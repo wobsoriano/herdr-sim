@@ -142,6 +142,11 @@ export class Input {
     return this.send(TAG.scroll, { dx, dy, x: p.x, y: p.y });
   }
 
+  // serve-sim only knows touches, so a simulator has no hover.
+  hover() {}
+
+  rest() {}
+
   softwareKeyboard() {
     return this.send(TAG.keyboard);
   }

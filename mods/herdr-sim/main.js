@@ -1,10 +1,10 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { exec, theme, appHome, shared, setShared, nextCommand, props, layout } from "herdr";
+import { exec, theme, appHome, shared, setShared, nextCommand, props, layout, settings } from "herdr";
 import net from "net";
 import { writeFile } from "fs/promises";
 import { serveSim, startHelper, keyUsages, touchEdge } from "./serve-sim.js";
-import { SDK, startAndroid } from "./android.js";
+import { SDK, startAndroid, killEmulator } from "./android.js";
 
 // Frames (serve-sim's MJPEG on iOS, android-stream.mjs's PNGs on Android) go to another mod's folder. Herdr refreshes
 // images under mods/ when they change, but a write inside this mod's own
@@ -122,15 +122,42 @@ async function listEmulators() {
   }));
 }
 
-// Grouped in the picker in this order. `start` opens a session: the device, its
+// Prints "dev <serial> <android version> <name>" per phone adb can use, and
+// "locked <serial> <state>" per one it can't (unauthorized, offline).
+const LIST_PHONES = `${SDK}
+adb="$sdk/platform-tools/adb"
+[ -x "$adb" ] || exit 0
+"$adb" devices 2>/dev/null | awk 'NR > 1 && NF && $1 !~ /^emulator-/ {print $1, $2}' | while read -r s state; do
+  if [ "$state" = device ]; then
+    echo "dev $s $("$adb" -s "$s" shell 'n=$(getprop ro.product.marketname); echo "$(getprop ro.build.version.release) \${n:-$(getprop ro.product.model)}"' </dev/null 2>/dev/null | head -1 | tr -d '\r')"
+  else
+    echo "locked $s $state"
+  fi
+done`;
+
+// Real phones, over USB or Wi-Fi debugging. One is on whenever adb lists it.
+async function listPhones() {
+  const r = await exec("sh", ["-c", LIST_PHONES]);
+  return r.stdout.split("\n").map((l) => l.trim().split(" ")).filter(([kind]) => kind === "dev" || kind === "locked")
+    .map(([kind, serial, version, ...name]) => kind === "dev"
+      ? { platform: "phone", id: `adb:${serial}`, serial, name: name.join(" ") || serial, os: version ? `Android ${version}` : "Android", booted: true, unusable: null }
+      : { platform: "phone", id: `adb:${serial}`, serial, name: serial, os: "Android", booted: false,
+          unusable: version === "unauthorized" ? "allow USB debugging on the phone" : version });
+}
+
+// Grouped in the picker in this order. `stop` shuts the device down for good;
+// a phone has none, since the view is no place to power one off. `start` opens a session: the device, its
 // input, and the host, port and path of a multipart stream of its frames.
 const PLATFORMS = [
   { id: "android", label: "Android", icon: "android", list: listEmulators,
     boot: (d) => exec("sh", ["-c", `${SDK}; nohup "$sdk/emulator/emulator" -avd "$1" -no-window -no-audio >/dev/null 2>&1 &`, "sh", d.avd]),
+    start: startAndroid, stop: killEmulator, kind: "emulator" },
+  { id: "phone", label: "Android phones", icon: "smartphone", list: listPhones,
+    boot: async () => {},
     start: startAndroid },
   { id: "ios", label: "iOS", icon: "apple", list: listSimulators,
     boot: (d) => exec("xcrun", ["simctl", "boot", d.id]),
-    start: startHelper },
+    start: startHelper, stop: (d) => exec("xcrun", ["simctl", "shutdown", d.id]), kind: "simulator" },
 ];
 const platformOf = (d) => PLATFORMS.find((p) => p.id === d.platform);
 
@@ -172,8 +199,14 @@ export default class Simulator extends View {
     this.keys = new Map();
     this.devices = [];
     this.picking = false;
+    // The toolbar button under the pointer: { id, tip }.
+    this.hot = null;
+    this.rightTools = [];
+    this.leftTool = null;
     this.booting = new Set();
     this.repairing = null;
+    // Device id -> when to stop waiting for it to shut down.
+    this.stopping = new Map();
     this.view = props()?.frames ?? claimPaneSlot();
     this.frames = frameFiles(this.view);
     this.opened = shared(LAST_PICKED);
@@ -236,6 +269,23 @@ export default class Simulator extends View {
     }
   }
 
+  // Shuts the shown emulator or simulator down; picking it again boots it.
+  async shutDown(cx) {
+    const device = this.session?.device;
+    const stop = device && platformOf(device).stop;
+    if (!stop) return;
+    this.stopping.set(device.id, Date.now() + 20000);
+    this.socket?.close();
+    cx.notify();
+    try {
+      await this.release(true);
+      await stop(device);
+    } catch (e) {
+      console.log(`herdr-sim shut down: ${e.message ?? e}`);
+      this.stopping.delete(device.id);
+    }
+  }
+
   repairInput(device) {
     this.picking = false;
     this.repairing = device.id;
@@ -258,6 +308,7 @@ export default class Simulator extends View {
       try {
         if (this.hidden()) {
           this.socket?.close();
+          this.session?.input.rest();
           this.paused = true;
           await sleep(cx, 500);
           continue;
@@ -270,11 +321,21 @@ export default class Simulator extends View {
           continue;
         }
         if (!device.booted) {
+          this.stopping.delete(device.id);
           this.set({ kind: this.booting.has(device.id) ? "booting" : "shutdown", device }, cx);
           await sleep(cx, 1000);
           continue;
         }
         this.booting.delete(device.id);
+        // It still lists as running for a moment; starting a session now would hold it up.
+        if (this.stopping.has(device.id)) {
+          if (Date.now() < this.stopping.get(device.id)) {
+            this.set({ kind: "stopping", device }, cx);
+            await sleep(cx, 500);
+            continue;
+          }
+          this.stopping.delete(device.id);
+        }
         if (this.repairing === device.id) {
           this.repairing = null;
           this.set({ kind: "repairing", device }, cx);
@@ -287,7 +348,7 @@ export default class Simulator extends View {
           await this.release();
           this.set({ kind: "starting", device }, cx);
           this.session = await platform.start(device);
-        } else if (this.paused && device.platform === "android") {
+        } else if (this.paused && device.platform !== "ios") {
           // Its frame helper exits once nothing watches; starting again reuses it if it didn't.
           this.session = await platform.start(device);
         }
@@ -392,6 +453,7 @@ export default class Simulator extends View {
       case "live": return null;
       case "starting": return p.device ? `Connecting to ${p.device.name}…` : "Starting…";
       case "repairing": return `Repairing input on ${p.device.name}. SpringBoard restarts and apps close.`;
+      case "stopping": return `Shutting down ${p.device.name}…`;
       case "booting": return `Booting ${p.device.name}…`;
       case "shutdown": return `${p.device.name} is shut down. Pick it again to boot it.`;
       case "no-device": return "Pick a device above";
@@ -455,20 +517,53 @@ export default class Simulator extends View {
 
   toolbar(t) {
     const live = this.phase.kind === "live";
+    const platform = this.phase.device && platformOf(this.phase.device);
+    const buttons = BUTTONS.filter((b) => !b.only || b.only === this.phase.device?.platform);
+    // For point(): the buttons at the row's right end in order, and the one at its left.
+    this.rightTools = buttons.map((b) => ({ id: b.id, tip: b.tip }));
+    this.leftTool = platform?.stop ? { id: "power", tip: `Shut down this ${platform.kind}` } : null;
     return h_flex().h(TOOLBAR).flex_none().items_center().justify_end().gap(2)
-      .children(BUTTONS.filter((b) => !b.only || b.only === this.phase.device?.platform).map((b) => this.tool(t, b.id, b.icon, b.tip, live, (cx) => {
+      .when(platform?.stop, (el) => el
+        .child(this.tool(t, "power", "power", `Shut down this ${platform.kind}`, live, (cx) => cx.spawn((cx) => this.shutDown(cx)))))
+      // What the button under the pointer does. Frames redraw the view many times
+      // a second, which a tooltip's half-second rest doesn't outlast.
+      .child(div().flex_1().min_w(0).px(6).truncate().text_size(12).text_color(t.muted).child(this.hot?.tip ?? ""))
+      .children(buttons.map((b) => this.tool(t, b.id, b.icon, b.tip, live, (cx) => {
         const input = this.session?.input;
         if (input) cx.spawn(() => b.press(input));
       })));
   }
 
   tool(t, id, icon, tip, enabled, action) {
+    const hot = this.hot?.id === id;
     return h_flex().id(`tool-${id}`).size(TOOLBAR - 2).flex_none().items_center().justify_center().rounded(6)
-      .text_color(enabled ? t.muted : t.dim).tooltip(tip)
-      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => action(cx)))
+      .when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => action(cx)))
+      .when(enabled && hot, (el) => el.bg(t.selected))
       .when(!enabled, (el) => el.opacity(0.5))
-      .child(svg(`${ICONS}/${icon}.svg`).size(14));
+      .child(svg(`${ICONS}/${icon}.svg`).size(14).text_color(!enabled ? t.dim : hot ? t.foreground : t.muted));
+  }
+
+  // Which toolbar button the pointer is over, from where it is in the view:
+  // the row sits under the selector, its buttons TOOLBAR apart from the right
+  // edge and one at the left. Event positions are window px, the layout isn't.
+  point(e, cx) {
+    const p = e.local_position;
+    const b = e.bounds;
+    if (!p || !b) return;
+    const zoom = settings()?.zoom || 1;
+    const x = p.x / zoom;
+    const y = p.y / zoom;
+    const width = b.width / zoom;
+    const top = PAD + HEADER - 8 + PAD;
+    let hot = null;
+    if (y >= top && y < top + TOOLBAR) {
+      const fromRight = Math.floor((width - PAD - x) / TOOLBAR);
+      if (x <= width - PAD && fromRight < this.rightTools.length) hot = this.rightTools[this.rightTools.length - 1 - fromRight];
+      else if (this.leftTool && x >= PAD && x < PAD + TOOLBAR) hot = this.leftTool;
+    }
+    if (hot?.id === this.hot?.id) return;
+    this.hot = hot;
+    cx.notify();
   }
 
   // Press, drag and release are one finger, as in Maestro's device view.
@@ -480,17 +575,24 @@ export default class Simulator extends View {
         const p = fraction(e);
         const input = this.session?.input;
         if (!p || !input) return;
+        input.hover(null);
         this.touch = { ...p, edge: touchEdge(p) };
         input.touch("begin", p, this.touch.edge);
       })
       .on_mouse_move((e) => {
         const p = fraction(e);
-        if (!this.touch || !p) return;
+        if (!p) return;
+        // No button down: the pointer is only resting there.
+        if (!this.touch) return void this.session?.input.hover(p);
         Object.assign(this.touch, p);
         this.session?.input.touch("move", p, this.touch.edge);
       })
       .on_mouse_up("left", (e) => this.lift(fraction(e)))
-      .on_hover((hovered) => { if (!hovered) this.lift(null); })
+      .on_hover((hovered) => {
+        if (hovered) return;
+        this.lift(null);
+        this.session?.input.hover(null);
+      })
       .on_scroll_wheel((e) => {
         const p = fraction(e);
         const input = this.session?.input;
@@ -519,6 +621,8 @@ export default class Simulator extends View {
       .on_key_down((e, cx) => this.keyDown(e, cx))
       .on_key_up((e, cx) => this.keyUp(e, cx))
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_mouse_move((e, cx) => this.point(e, cx))
+      .on_hover((hovered, cx) => { if (!hovered && this.hot) { this.hot = null; cx.notify(); } })
       .child(this.selector(t))
       .child(this.toolbar(t))
       .child(v_flex().flex_1().items_center().justify_center()
